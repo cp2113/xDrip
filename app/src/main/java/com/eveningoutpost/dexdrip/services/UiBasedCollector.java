@@ -12,7 +12,9 @@ import android.app.Notification;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.provider.Settings;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
@@ -61,6 +63,13 @@ public class UiBasedCollector extends NotificationListenerService {
     private static final String ENABLED_NOTIFICATION_LISTENERS = "enabled_notification_listeners";
     private static final String ACTION_NOTIFICATION_LISTENER_SETTINGS = "android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS";
 
+    // GDH-style cycle gating & debounce constants for Medtronic ongoing notifications
+    private static final long MEDTRONIC_MIN_CHANGED_INTERVAL_MS = 45_000L;
+    private static final long MEDTRONIC_IGNORE_SAME_BEFORE_MS = 280_000L;
+    private static final long MEDTRONIC_COMMIT_DEADLINE_MS = 320_000L;
+    private static final long MEDTRONIC_OUT_OF_SYNC_MS = 360_000L;
+    private static final long MEDTRONIC_RECONNECT_DEBOUNCE_MS = 3_000L;
+
     private static final HashSet<String> coOptedPackages = new HashSet<>();
     private static final HashSet<String> coOptedPackagesAll = new HashSet<>();
     private static final HashSet<String> companionAppIoBPackages = new HashSet<>();
@@ -69,6 +78,15 @@ public class UiBasedCollector extends NotificationListenerService {
 
     @VisibleForTesting
     String lastPackage;
+
+    private final Object medtronicLock = new Object();
+    private final Handler medtronicHandler = new Handler(Looper.getMainLooper());
+    private long lastMedtronicAcceptedTime = 0L;
+    private int lastMedtronicAcceptedValue = -1;
+    private long pendingMedtronicPostTime = 0L;
+    private int pendingMedtronicValue = -1;
+    private long pendingMedtronicGeneration = 0L;
+    private Runnable pendingMedtronicCommit = null;
 
     static {
         coOptedPackages.add("com.dexcom.g6");
@@ -124,8 +142,8 @@ public class UiBasedCollector extends NotificationListenerService {
         coOptedPackagesAll.add("com.dexcom.dexcomone");
         coOptedPackagesAll.add("com.dexcom.d1plus");
         coOptedPackagesAll.add("com.dexcom.stelo");
-        coOptedPackagesAll.add("com.medtronic.diabetes.guardian");
-        coOptedPackagesAll.add("com.medtronic.diabetes.simplera.eu");
+        // Medtronic apps use persistent ongoing notifications for live CGM values;
+        // excluding them from coOptedPackagesAll avoids parsing non-ongoing alert popups.
         coOptedPackagesAll.add("com.senseonics.gen12androidapp");
         coOptedPackagesAll.add("com.senseonics.androidapp");
         coOptedPackagesAll.add("com.microtech.aidexx.mgdl");
@@ -168,6 +186,10 @@ public class UiBasedCollector extends NotificationListenerService {
         companionAppIoBRegexes.add(Pattern.compile("^(" + numberPattern + ")(" + suffixPattern + ")$"));
     }
 
+    static boolean isMedtronicPackage(final String pkg) {
+        return pkg != null && pkg.startsWith("com.medtronic.");
+    }
+
     @Override
     public void onNotificationPosted(final StatusBarNotification sbn) {
         val fromPackage = sbn.getPackageName();
@@ -176,8 +198,11 @@ public class UiBasedCollector extends NotificationListenerService {
                 UserError.Log.d(TAG, "Notification from: " + fromPackage);
                 if (sbn.isOngoing() || coOptedPackagesAll.contains(fromPackage)) {
                     lastPackage = fromPackage;
-                    processNotification(sbn.getNotification());
-                    BlueTails.immortality();
+                    val postTime = sbn.getPostTime() > 0 ? sbn.getPostTime() : JoH.tsl();
+                    processNotification(sbn.getNotification(), postTime);
+                    if (!isMedtronicPackage(fromPackage)) {
+                        BlueTails.immortality();
+                    }
                 }
             } else {
                 if (JoH.pratelimit("warn-notification-access", 7200)) {
@@ -217,6 +242,7 @@ public class UiBasedCollector extends NotificationListenerService {
             UserError.Log.e(TAG, "exception in processCompanionAppIoBNotificationTitle: " + e);
         }
     }
+
     private void processCompanionAppIoBNotificationCV(final RemoteViews cview) {
         if (cview == null) return;
         val applied = cview.apply(this, null);
@@ -265,13 +291,21 @@ public class UiBasedCollector extends NotificationListenerService {
         //
     }
 
+    @Override
+    public void onDestroy() {
+        synchronized (medtronicLock) {
+            cancelPendingMedtronicCommitLocked();
+        }
+        super.onDestroy();
+    }
+
     @Nullable
     @Override
     public IBinder onBind(Intent intent) {
         return super.onBind(intent);
     }
 
-    private void processNotification(final Notification notification) {
+    private void processNotification(final Notification notification, final long postTime) {
         if (notification == null) {
             UserError.Log.e(TAG, "Null notification");
             return;
@@ -280,14 +314,18 @@ public class UiBasedCollector extends NotificationListenerService {
         if (notification.contentView != null) {
             val cid = notification.getChannelId();
             UserError.Log.d(TAG, "Channel ID: " + cid);
-            processRemote(notification.contentView);
+            if (!processRemote(notification.contentView, postTime) && notification.bigContentView != null) {
+                processRemote(notification.bigContentView, postTime);
+            }
+        } else if (notification.bigContentView != null) {
+            processRemote(notification.bigContentView, postTime);
         } else {
             int mgdl;
             String t;
             if (notification.extras != null
                     && (isValidString(t = notification.extras.getString(Notification.EXTRA_TITLE)))
                     && (mgdl = tryExtractString(t)) > 0) {
-                handleNewValue(mgdl);
+                submitNewValue(postTime, mgdl);
             } else {
                 UserError.Log.e(TAG, "Content is empty");
             }
@@ -343,7 +381,7 @@ public class UiBasedCollector extends NotificationListenerService {
     }
 
     @SuppressWarnings("UnnecessaryLocalVariable")
-    private boolean processRemote(final RemoteViews cview) {
+    private boolean processRemote(final RemoteViews cview, final long postTime) {
         if (cview == null) return false;
         val applied = cview.apply(this, null);
         val root = (ViewGroup) applied.getRootView();
@@ -373,7 +411,7 @@ public class UiBasedCollector extends NotificationListenerService {
         } else if (matches > 1) {
             UserError.Log.e(TAG, "Found too many matches: " + matches);
         } else {
-            handleNewValue(mgdl);
+            submitNewValue(postTime, mgdl);
             return true;
         }
         return false;
@@ -421,6 +459,113 @@ public class UiBasedCollector extends NotificationListenerService {
         return pkg.toLowerCase().contains("mmol");
     }
 
+    boolean submitNewValue(final long postTime, final int mgdl) {
+        if (isMedtronicPackage(lastPackage)) {
+            return handleMedtronicValue(postTime, mgdl);
+        }
+        return handleNewValue(postTime, mgdl);
+    }
+
+    boolean handleMedtronicValue(final long postTime, final int mgdl) {
+        if (mgdl < 40 || mgdl > 405) {
+            UserError.Log.wtf(TAG, "Glucose value outside acceptable range: " + mgdl);
+            return false;
+        }
+        synchronized (medtronicLock) {
+            if (lastMedtronicAcceptedTime == 0L) {
+                val lastBg = BgReading.last();
+                if (lastBg != null && lastBg.timestamp < postTime) {
+                    lastMedtronicAcceptedTime = lastBg.timestamp;
+                    lastMedtronicAcceptedValue = (int) Math.round(lastBg.calculated_value);
+                }
+            }
+
+            if (lastMedtronicAcceptedTime == 0L) {
+                cancelPendingMedtronicCommitLocked();
+                return commitMedtronicValueLocked(postTime, mgdl);
+            }
+
+            val diff = postTime - lastMedtronicAcceptedTime;
+            if (diff <= 0L) {
+                UserError.Log.d(TAG, "Medtronic: ignoring out-of-order/duplicate timestamp diff=" + diff);
+                return false;
+            }
+
+            val valueChanged = (mgdl != lastMedtronicAcceptedValue);
+            if (valueChanged) {
+                if (diff < MEDTRONIC_MIN_CHANGED_INTERVAL_MS) {
+                    UserError.Log.d(TAG, "Medtronic: ignoring changed value too soon diff=" + diff + "ms");
+                    return false;
+                }
+                cancelPendingMedtronicCommitLocked();
+                return commitMedtronicValueLocked(postTime, mgdl);
+            }
+
+            // Unchanged value: ignore mid-cycle status/IOB notification refreshes
+            if (diff < MEDTRONIC_IGNORE_SAME_BEFORE_MS) {
+                UserError.Log.d(TAG, "Medtronic: ignoring unchanged value mid-cycle diff=" + diff + "ms");
+                return false;
+            }
+
+            // Near the 5-minute boundary: wait until deadline in case the updated value arrives right after
+            if (diff < MEDTRONIC_COMMIT_DEADLINE_MS) {
+                val delay = MEDTRONIC_COMMIT_DEADLINE_MS - diff;
+                schedulePendingMedtronicCommitLocked(postTime, mgdl, delay);
+                return false;
+            }
+
+            // After a longer gap/reconnect: debounce briefly for two-step notification updates
+            if (diff >= MEDTRONIC_OUT_OF_SYNC_MS) {
+                schedulePendingMedtronicCommitLocked(postTime, mgdl, MEDTRONIC_RECONNECT_DEBOUNCE_MS);
+                return false;
+            }
+
+            cancelPendingMedtronicCommitLocked();
+            return commitMedtronicValueLocked(postTime, mgdl);
+        }
+    }
+
+    private void schedulePendingMedtronicCommitLocked(final long postTime, final int mgdl, final long delayMs) {
+        cancelPendingMedtronicCommitLocked();
+        pendingMedtronicPostTime = postTime;
+        pendingMedtronicValue = mgdl;
+        final long generation = ++pendingMedtronicGeneration;
+        pendingMedtronicCommit = () -> {
+            synchronized (medtronicLock) {
+                if (generation != pendingMedtronicGeneration) {
+                    return;
+                }
+                val ts = pendingMedtronicPostTime;
+                val valMgdl = pendingMedtronicValue;
+                pendingMedtronicCommit = null;
+                pendingMedtronicPostTime = 0L;
+                pendingMedtronicValue = -1;
+                if (ts > 0L && valMgdl > 0) {
+                    commitMedtronicValueLocked(ts, valMgdl);
+                }
+            }
+        };
+        UserError.Log.d(TAG, "Medtronic: waiting " + delayMs + "ms before committing unchanged value " + mgdl);
+        medtronicHandler.postDelayed(pendingMedtronicCommit, Math.max(0L, delayMs));
+    }
+
+    private void cancelPendingMedtronicCommitLocked() {
+        pendingMedtronicGeneration++;
+        if (pendingMedtronicCommit != null) {
+            medtronicHandler.removeCallbacks(pendingMedtronicCommit);
+            pendingMedtronicCommit = null;
+        }
+        pendingMedtronicPostTime = 0L;
+        pendingMedtronicValue = -1;
+    }
+
+    private boolean commitMedtronicValueLocked(final long postTime, final int mgdl) {
+        val inserted = handleNewValue(postTime, mgdl);
+        lastMedtronicAcceptedTime = postTime;
+        lastMedtronicAcceptedValue = mgdl;
+        return inserted;
+    }
+
     boolean handleNewValue(final int mgdl) {
         val timestamp = JoH.tsl();
         return handleNewValue(timestamp, mgdl);
@@ -432,8 +577,9 @@ public class UiBasedCollector extends NotificationListenerService {
         UserError.Log.d(TAG, "Found specific value: " + mgdl);
 
         if ((mgdl >= 40 && mgdl <= 405)) {
+            val isMedtronic = isMedtronicPackage(lastPackage);
             val grace = DexCollectionType.getCurrentSamplePeriod() * 4;
-            val recentbt = msSince(lastReadingTimestamp) < grace;
+            val recentbt = !isMedtronic && msSince(lastReadingTimestamp) < grace;
             val dedupe = (!recentbt && isDifferentToLast(mgdl)) ? Constants.SECOND_IN_MS * 10
                     : DexCollectionType.getCurrentDeduplicationPeriod();
             val period = recentbt ? grace : dedupe;
