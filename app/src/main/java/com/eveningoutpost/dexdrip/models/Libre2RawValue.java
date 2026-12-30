@@ -30,12 +30,14 @@ public class Libre2RawValue extends PlusModel {
     @Column(name = "glucose", index = false)
     public double glucose;
 
-    public static List<Libre2RawValue> weightedAverageInterval(long min) {
+   public static List<Libre2RawValue> weightedAverageInterval(long min) {
         double timestamp = (new Date().getTime()) - (60000 * min);
         return new Select()
                 .from(Libre2RawValue.class)
                 .where("ts >= " + timestamp)
-                .orderBy("ts asc")
+                .where("glucose != 0")
+                .orderBy("ts desc")
+                .limit(1)
                 .execute();
     }
 
