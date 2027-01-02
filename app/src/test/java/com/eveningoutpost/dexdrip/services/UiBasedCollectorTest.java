@@ -2,6 +2,10 @@ package com.eveningoutpost.dexdrip.services;
 
 import static com.google.common.truth.Truth.assertWithMessage;
 
+import android.app.Notification;
+import android.os.Bundle;
+import android.os.Looper;
+
 import com.eveningoutpost.dexdrip.RobolectricTestWithConfig;
 import com.eveningoutpost.dexdrip.models.BgReading;
 import com.eveningoutpost.dexdrip.models.JoH;
@@ -11,6 +15,9 @@ import com.eveningoutpost.dexdrip.utilitymodels.Pref;
 
 import org.junit.Before;
 import org.junit.Test;
+import org.robolectric.Shadows;
+
+import java.util.concurrent.TimeUnit;
 
 import lombok.val;
 
@@ -329,6 +336,130 @@ public class UiBasedCollectorTest extends RobolectricTestWithConfig {
         assertWithMessage("integer equal to threshold 29").that(ui.tryExtractString("29")).isEqualTo(-1);
         assertWithMessage("decimal equal to threshold 29").that(ui.tryExtractString("29.0")).isEqualTo(-1);
         assertWithMessage("decimal > 29").that(ui.tryExtractString("110.0")).isEqualTo(-1);
+    }
+
+    @Test
+    public void medtronic_midCycleRefreshThenChangedValue_acceptsNewValueWithoutStaircase() {
+        BgReading.deleteALL();
+        val ui = new UiBasedCollector();
+        ui.lastPackage = "com.medtronic.diabetes.guardian";
+        val start = JoH.tsl();
+
+        assertWithMessage("initial reading accepted")
+                .that(ui.handleMedtronicValue(start, 100)).isTrue();
+
+        // 260s mid-cycle status refresh with stale value -> ignored
+        assertWithMessage("mid-cycle unchanged refresh ignored")
+                .that(ui.handleMedtronicValue(start + 260_000L, 100)).isFalse();
+
+        // 295s pre-update refresh with stale value -> deferred, not inserted yet
+        assertWithMessage("boundary unchanged refresh deferred")
+                .that(ui.handleMedtronicValue(start + 295_000L, 100)).isFalse();
+
+        // 296s (1s later) true new value arrives -> cancels deferred commit & inserts immediately
+        assertWithMessage("changed value 1s later accepted immediately")
+                .that(ui.handleMedtronicValue(start + 296_000L, 110)).isTrue();
+
+        // Advance looper past the 320s deadline to verify the cancelled 100 does not fire later
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(30_000L, TimeUnit.MILLISECONDS);
+
+        val last = BgReading.last();
+        assertWithMessage("last reading exists").that(last).isNotNull();
+        assertWithMessage("last reading timestamp is the new value timestamp")
+                .that(last.timestamp).isEqualTo(start + 296_000L);
+        assertWithMessage("last reading value is the new value, not overwritten by cancelled stale commit")
+                .that((int) Math.round(last.calculated_value)).isEqualTo(110);
+    }
+
+    @Test
+    public void medtronic_flatValueInBoundaryWindow_commitsAfterDeadline() {
+        BgReading.deleteALL();
+        val ui = new UiBasedCollector();
+        ui.lastPackage = "com.medtronic.diabetes.guardian";
+        val start = JoH.tsl();
+
+        assertWithMessage("initial reading accepted")
+                .that(ui.handleMedtronicValue(start, 100)).isTrue();
+
+        // Unchanged reading at 295s -> deferred until 320s (25s delay)
+        assertWithMessage("unchanged boundary reading deferred")
+                .that(ui.handleMedtronicValue(start + 295_000L, 100)).isFalse();
+
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(24_000L, TimeUnit.MILLISECONDS);
+        assertWithMessage("not committed before deadline")
+                .that(BgReading.last().timestamp).isEqualTo(start);
+
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(1_000L, TimeUnit.MILLISECONDS);
+        val last = BgReading.last();
+        assertWithMessage("flat reading committed after 320s deadline")
+                .that(last.timestamp).isEqualTo(start + 295_000L);
+        assertWithMessage("flat reading preserves value")
+                .that((int) Math.round(last.calculated_value)).isEqualTo(100);
+    }
+
+    @Test
+    public void medtronic_flatValueIn320to359Window_commitsAfterDebounce() {
+        BgReading.deleteALL();
+        val ui = new UiBasedCollector();
+        ui.lastPackage = "com.medtronic.diabetes.guardian";
+        val start = JoH.tsl();
+
+        assertWithMessage("initial reading accepted")
+                .that(ui.handleMedtronicValue(start, 100)).isTrue();
+
+        // Genuinely flat reading arriving at 330s (inside 320-359s window) -> 3s debounce
+        assertWithMessage("reading at 330s scheduled for short debounce")
+                .that(ui.handleMedtronicValue(start + 330_000L, 100)).isFalse();
+
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(3_000L, TimeUnit.MILLISECONDS);
+        val last = BgReading.last();
+        assertWithMessage("flat reading in 320-359s window committed")
+                .that(last.timestamp).isEqualTo(start + 330_000L);
+        assertWithMessage("flat reading in 320-359s window value preserved")
+                .that((int) Math.round(last.calculated_value)).isEqualTo(100);
+    }
+
+    @Test
+    public void medtronic_jamDetection_blocksExcessiveRepeats() {
+        BgReading.deleteALL();
+        val ui = new UiBasedCollector();
+        ui.lastPackage = "com.medtronic.diabetes.guardian";
+        val start = JoH.tsl();
+
+        assertWithMessage("initial reading accepted")
+                .that(ui.handleMedtronicValue(start, 100)).isTrue();
+
+        // Repeats 1..9 at 330s intervals -> accepted up to jamThreshold (9)
+        for (int i = 1; i <= 9; i++) {
+            val ts = start + (330_000L * i);
+            ui.handleMedtronicValue(ts, 100);
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(3_000L, TimeUnit.MILLISECONDS);
+            assertWithMessage("repeat " + i + " committed")
+                    .that(BgReading.last().timestamp).isEqualTo(ts);
+        }
+
+        // 10th repeat (11th identical value) -> rejected by isJammed()
+        val jammedTs = start + (330_000L * 10);
+        ui.handleMedtronicValue(jammedTs, 100);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(3_000L, TimeUnit.MILLISECONDS);
+        assertWithMessage("jammed repeat rejected")
+                .that(BgReading.last().timestamp).isEqualTo(start + (330_000L * 9));
+    }
+
+    @Test
+    public void medtronic_nonOngoingTextAlertPopup_isIgnored() {
+        BgReading.deleteALL();
+        val ui = new UiBasedCollector();
+        ui.lastPackage = "com.medtronic.diabetes.guardian";
+        val start = JoH.tsl();
+
+        val notification = new Notification();
+        notification.extras = new Bundle();
+        notification.extras.putString(Notification.EXTRA_TITLE, "High glucose 250 mg/dL");
+
+        ui.processNotification(notification, start, false);
+        assertWithMessage("non-ongoing Medtronic text alert popup ignored")
+                .that(BgReading.last()).isNull();
     }
 
 }
