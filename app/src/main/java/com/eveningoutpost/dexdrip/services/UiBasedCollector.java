@@ -15,6 +15,7 @@ import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
@@ -63,12 +64,12 @@ public class UiBasedCollector extends NotificationListenerService {
     private static final String ENABLED_NOTIFICATION_LISTENERS = "enabled_notification_listeners";
     private static final String ACTION_NOTIFICATION_LISTENER_SETTINGS = "android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS";
 
-    // GDH-style cycle gating & debounce constants for Medtronic ongoing notifications
+    // GDH-style cycle gating & debounce constants for Medtronic notifications
     private static final long MEDTRONIC_MIN_CHANGED_INTERVAL_MS = 45_000L;
     private static final long MEDTRONIC_IGNORE_SAME_BEFORE_MS = 280_000L;
     private static final long MEDTRONIC_COMMIT_DEADLINE_MS = 320_000L;
-    private static final long MEDTRONIC_OUT_OF_SYNC_MS = 360_000L;
     private static final long MEDTRONIC_RECONNECT_DEBOUNCE_MS = 3_000L;
+    private static final String MEDTRONIC_WAKELOCK_TAG = "medtronic-companion-wait";
 
     private static final HashSet<String> coOptedPackages = new HashSet<>();
     private static final HashSet<String> coOptedPackagesAll = new HashSet<>();
@@ -87,6 +88,7 @@ public class UiBasedCollector extends NotificationListenerService {
     private int pendingMedtronicValue = -1;
     private long pendingMedtronicGeneration = 0L;
     private Runnable pendingMedtronicCommit = null;
+    private PowerManager.WakeLock pendingMedtronicWakeLock = null;
 
     static {
         coOptedPackages.add("com.dexcom.g6");
@@ -142,8 +144,8 @@ public class UiBasedCollector extends NotificationListenerService {
         coOptedPackagesAll.add("com.dexcom.dexcomone");
         coOptedPackagesAll.add("com.dexcom.d1plus");
         coOptedPackagesAll.add("com.dexcom.stelo");
-        // Medtronic apps use persistent ongoing notifications for live CGM values;
-        // excluding them from coOptedPackagesAll avoids parsing non-ongoing alert popups.
+        coOptedPackagesAll.add("com.medtronic.diabetes.guardian");
+        coOptedPackagesAll.add("com.medtronic.diabetes.simplera.eu");
         coOptedPackagesAll.add("com.senseonics.gen12androidapp");
         coOptedPackagesAll.add("com.senseonics.androidapp");
         coOptedPackagesAll.add("com.microtech.aidexx.mgdl");
@@ -196,10 +198,11 @@ public class UiBasedCollector extends NotificationListenerService {
         if (coOptedPackages.contains(fromPackage)) {
             if (getDexCollectionType() == UiBased) {
                 UserError.Log.d(TAG, "Notification from: " + fromPackage);
-                if (sbn.isOngoing() || coOptedPackagesAll.contains(fromPackage)) {
+                val isOngoing = sbn.isOngoing();
+                if (isOngoing || coOptedPackagesAll.contains(fromPackage)) {
                     lastPackage = fromPackage;
                     val postTime = sbn.getPostTime() > 0 ? sbn.getPostTime() : JoH.tsl();
-                    processNotification(sbn.getNotification(), postTime);
+                    processNotification(sbn.getNotification(), postTime, isOngoing);
                     if (!isMedtronicPackage(fromPackage)) {
                         BlueTails.immortality();
                     }
@@ -305,7 +308,7 @@ public class UiBasedCollector extends NotificationListenerService {
         return super.onBind(intent);
     }
 
-    private void processNotification(final Notification notification, final long postTime) {
+    void processNotification(final Notification notification, final long postTime, final boolean isOngoing) {
         if (notification == null) {
             UserError.Log.e(TAG, "Null notification");
             return;
@@ -319,6 +322,9 @@ public class UiBasedCollector extends NotificationListenerService {
             }
         } else if (notification.bigContentView != null) {
             processRemote(notification.bigContentView, postTime);
+        } else if (isMedtronicPackage(lastPackage) && !isOngoing) {
+            // Non-ongoing Medtronic notifications without RemoteViews are alert popups, not live CGM banners
+            UserError.Log.d(TAG, "Ignoring non-ongoing Medtronic text notification");
         } else {
             int mgdl;
             String t;
@@ -327,7 +333,11 @@ public class UiBasedCollector extends NotificationListenerService {
                     && (mgdl = tryExtractString(t)) > 0) {
                 submitNewValue(postTime, mgdl);
             } else {
-                UserError.Log.e(TAG, "Content is empty");
+                if (isMedtronicPackage(lastPackage)) {
+                    UserError.Log.d(TAG, "Content is empty");
+                } else {
+                    UserError.Log.e(TAG, "Content is empty");
+                }
             }
         }
     }
@@ -514,22 +524,19 @@ public class UiBasedCollector extends NotificationListenerService {
                 return false;
             }
 
-            // After a longer gap/reconnect: debounce briefly for two-step notification updates
-            if (diff >= MEDTRONIC_OUT_OF_SYNC_MS) {
-                schedulePendingMedtronicCommitLocked(postTime, mgdl, MEDTRONIC_RECONNECT_DEBOUNCE_MS);
-                return false;
-            }
-
-            cancelPendingMedtronicCommitLocked();
-            return commitMedtronicValueLocked(postTime, mgdl);
+            // Past the 5-minute boundary (including late jitter or reconnect): brief debounce for two-step updates
+            schedulePendingMedtronicCommitLocked(postTime, mgdl, MEDTRONIC_RECONNECT_DEBOUNCE_MS);
+            return false;
         }
     }
 
     private void schedulePendingMedtronicCommitLocked(final long postTime, final int mgdl, final long delayMs) {
         cancelPendingMedtronicCommitLocked();
+        final long safeDelay = Math.max(0L, delayMs);
         pendingMedtronicPostTime = postTime;
         pendingMedtronicValue = mgdl;
         final long generation = ++pendingMedtronicGeneration;
+        acquirePendingWakeLockLocked(safeDelay + 5_000L);
         pendingMedtronicCommit = () -> {
             synchronized (medtronicLock) {
                 if (generation != pendingMedtronicGeneration) {
@@ -540,13 +547,14 @@ public class UiBasedCollector extends NotificationListenerService {
                 pendingMedtronicCommit = null;
                 pendingMedtronicPostTime = 0L;
                 pendingMedtronicValue = -1;
+                releasePendingWakeLockLocked();
                 if (ts > 0L && valMgdl > 0) {
                     commitMedtronicValueLocked(ts, valMgdl);
                 }
             }
         };
-        UserError.Log.d(TAG, "Medtronic: waiting " + delayMs + "ms before committing unchanged value " + mgdl);
-        medtronicHandler.postDelayed(pendingMedtronicCommit, Math.max(0L, delayMs));
+        UserError.Log.d(TAG, "Medtronic: waiting " + safeDelay + "ms before committing unchanged value " + mgdl);
+        medtronicHandler.postDelayed(pendingMedtronicCommit, safeDelay);
     }
 
     private void cancelPendingMedtronicCommitLocked() {
@@ -557,6 +565,29 @@ public class UiBasedCollector extends NotificationListenerService {
         }
         pendingMedtronicPostTime = 0L;
         pendingMedtronicValue = -1;
+        releasePendingWakeLockLocked();
+    }
+
+    private void acquirePendingWakeLockLocked(final long timeoutMs) {
+        releasePendingWakeLockLocked();
+        try {
+            final int clampedTimeout = (int) Math.min(Math.max(timeoutMs, 1_000L), 60_000L);
+            pendingMedtronicWakeLock = JoH.getWakeLock(MEDTRONIC_WAKELOCK_TAG, clampedTimeout);
+        } catch (Exception e) {
+            UserError.Log.d(TAG, "Failed to acquire wakelock: " + e);
+            pendingMedtronicWakeLock = null;
+        }
+    }
+
+    private void releasePendingWakeLockLocked() {
+        if (pendingMedtronicWakeLock != null) {
+            try {
+                JoH.releaseWakeLock(pendingMedtronicWakeLock);
+            } catch (Exception e) {
+                UserError.Log.d(TAG, "Failed to release wakelock: " + e);
+            }
+            pendingMedtronicWakeLock = null;
+        }
     }
 
     private boolean commitMedtronicValueLocked(final long postTime, final int mgdl) {
